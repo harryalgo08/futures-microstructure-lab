@@ -1,0 +1,10 @@
+databento>=0.89
+pandas>=2.2
+numpy>=1.26
+matplotlib>=3.8
+python-dotenv>=1.0
+jupyter>=1.0
+nbconvert>=7.0
+pytest>=8.0
+ruff>=0.6
+-e .
