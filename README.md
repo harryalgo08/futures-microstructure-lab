@@ -44,6 +44,6 @@ pytest                         # unit tests on synthetic data, no API calls
 
 ## About me
 
-Harry Do, buy-side investor in Ho Chi Minh City and former futures trader (Vietnamese index futures), building market-data and research tools in Python. My own early backtests made the splicing mistake above, which is why this was the first study. [LinkedIn]([ADD LINK])
+Harry Do, buy-side investor in Ho Chi Minh City and former futures trader (Vietnamese index futures), building market-data and research tools in Python. My own early backtests made the splicing mistake above, which is why this was the first study. [LinkedIn](https://www.linkedin.com/in/harry-do-a3b538170/)
 
 Code is MIT licensed.
