@@ -1,8 +1,8 @@
-"""Feature functions on Databento DataFrames (as returned by ``DBNStore.to_df()``).
+"""Futures-roll features on Databento DataFrames (as returned by ``DBNStore.to_df()``).
 
 Pure pandas/numpy, no network access, so everything here is unit-tested on synthetic data.
-Column names follow Databento's schemas: ``bid_px_00``, ``ask_px_00``, ``bid_sz_00``,
-``ask_sz_00`` for top of book, ``volume`` and ``symbol`` for OHLCV bars.
+Inputs are ``ohlcv-1d`` bars and ``definition`` records requested with parent symbology
+(``ES.FUT``), which returns every contract month and calendar spread under a root.
 """
 
 from __future__ import annotations
@@ -13,90 +13,7 @@ from collections.abc import Iterable
 import numpy as np
 import pandas as pd
 
-ES_TICK = 0.25
 MONTH_CODES = "FGHJKMNQUVXZ"
-
-
-# --- top of book -----------------------------------------------------------------------------
-
-
-def clean_top_of_book(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop rows with an empty, locked or crossed top of book."""
-    ok = (
-        df["bid_px_00"].notna()
-        & df["ask_px_00"].notna()
-        & (df["ask_px_00"] > df["bid_px_00"])
-        & (df["bid_sz_00"] > 0)
-        & (df["ask_sz_00"] > 0)
-    )
-    return df.loc[ok]
-
-
-def mid_price(df: pd.DataFrame) -> pd.Series:
-    """Midpoint of best bid and best ask."""
-    return ((df["bid_px_00"] + df["ask_px_00"]) / 2).rename("mid")
-
-
-def spread_ticks(df: pd.DataFrame, tick_size: float = ES_TICK) -> pd.Series:
-    """Quoted spread in ticks."""
-    return ((df["ask_px_00"] - df["bid_px_00"]) / tick_size).rename("spread_ticks")
-
-
-def book_imbalance(df: pd.DataFrame) -> pd.Series:
-    """Top-of-book imbalance ``(bid_sz - ask_sz) / (bid_sz + ask_sz)``, in [-1, 1]."""
-    bid = df["bid_sz_00"].astype(float)
-    ask = df["ask_sz_00"].astype(float)
-    total = bid + ask
-    return ((bid - ask) / total).where(total > 0).rename("imbalance")
-
-
-def sample_on_grid(df: pd.DataFrame, freq: str = "1s") -> pd.DataFrame:
-    """State of the book at each clock tick: the last update at or before that time.
-
-    Sampling on a clock (rather than on every update) stops busy moments from dominating
-    the statistics. ``df`` must have a sorted DatetimeIndex.
-    """
-    grid = pd.date_range(df.index[0].ceil(freq), df.index[-1].floor(freq), freq=freq)
-    pos = df.index.searchsorted(grid, side="right") - 1
-    out = df.iloc[pos].copy()
-    out.index = grid
-    return out
-
-
-def forward_change(series: pd.Series, horizon: str | pd.Timedelta) -> pd.Series:
-    """``series(t + h) - series(t)``, using the last value at or before ``t + h``.
-
-    NaN where ``t + h`` falls after the last observation, so the end of the sample is
-    never filled with a stale value. Apply per session to avoid crossing overnight gaps.
-    """
-    h = pd.Timedelta(horizon)
-    idx = series.index
-    target = idx + h
-    pos = idx.searchsorted(target, side="right") - 1
-    values = series.to_numpy(dtype=float)
-    fwd = np.where(target > idx[-1], np.nan, values[pos])
-    return pd.Series(fwd - values, index=idx, name=f"fwd_{horizon}")
-
-
-def decile_table(signal: pd.Series, outcomes: pd.DataFrame, n_bins: int = 10) -> pd.DataFrame:
-    """Mean and standard error of each outcome column by signal decile.
-
-    Deciles are formed on the rank of the signal, so heavy ties (common for imbalance on
-    a thick book) still give equal-sized bins.
-    """
-    bins = pd.qcut(signal.rank(method="first"), n_bins, labels=range(1, n_bins + 1))
-    grouped = outcomes.groupby(bins, observed=True)
-    table = pd.DataFrame(
-        {"signal_mean": signal.groupby(bins, observed=True).mean(), "n": grouped.size()}
-    )
-    for col in outcomes.columns:
-        table[f"{col}_mean"] = grouped[col].mean()
-        table[f"{col}_se"] = grouped[col].sem()
-    table.index.name = "decile"
-    return table
-
-
-# --- futures roll ----------------------------------------------------------------------------
 
 
 def is_outright(symbols: Iterable[str], root: str = "ES") -> np.ndarray:
@@ -105,22 +22,123 @@ def is_outright(symbols: Iterable[str], root: str = "ES") -> np.ndarray:
     return np.array([bool(pattern.match(s)) for s in symbols])
 
 
-def daily_volume_by_contract(bars: pd.DataFrame, root: str = "ES") -> pd.DataFrame:
-    """Daily volume, one column per outright contract month (spreads removed)."""
-    outrights = bars.loc[is_outright(bars["symbol"], root)]
-    wide = outrights.pivot_table(
-        index=outrights.index.normalize(), columns="symbol", values="volume", aggfunc="sum"
+def contract_info(definitions: pd.DataFrame, root: str) -> pd.DataFrame:
+    """One row per outright futures contract, indexed by ``instrument_id``.
+
+    Adds a ``contract`` label with a two-digit year (``ESZ26``), because CME's raw
+    symbols reuse one digit per decade (``ESZ6`` was also the 2016 contract).
+    """
+    fut = definitions.loc[is_outright(definitions["raw_symbol"], root)]
+    info = fut.drop_duplicates("instrument_id", keep="last").set_index("instrument_id")
+    info = info[["raw_symbol", "expiration", "min_price_increment"]].copy()
+    info["contract"] = info["raw_symbol"].str[:-1] + info["expiration"].dt.strftime("%y")
+    return info
+
+
+def daily_by_contract(
+    bars: pd.DataFrame, info: pd.DataFrame, field: str = "volume"
+) -> pd.DataFrame:
+    """Daily ``field`` (volume or close), one column per outright, weekdays only.
+
+    Spreads drop out because they are not in ``info``. Weekend rows (the short Sunday
+    evening session in a UTC-dated bar) are removed so they cannot flip the front month.
+    """
+    bars = bars.loc[bars["instrument_id"].isin(info.index)]
+    bars = bars.loc[bars.index.dayofweek < 5]
+    contract = bars["instrument_id"].map(info["contract"])
+    wide = bars.assign(contract=contract).pivot_table(
+        index=bars.index.normalize(), columns="contract", values=field, aggfunc="last"
     )
-    return wide.fillna(0).astype("int64")
+    expiry = info.set_index("contract")["expiration"]
+    wide = wide[sorted(wide.columns, key=expiry.get)]
+    return wide.fillna(0).astype("int64") if field == "volume" else wide
 
 
-def front_by_volume(volume: pd.DataFrame) -> pd.Series:
-    """The contract with the most volume each day."""
-    return volume.idxmax(axis=1).rename("front")
+def front_schedule(volume: pd.DataFrame, expiry: pd.Series, confirm_days: int = 3) -> pd.Series:
+    """The front contract each day by volume, only ever rolling forward.
+
+    A later-expiring contract becomes the front once it has led volume for
+    ``confirm_days`` sessions in a row; the switch is dated to the first of them.
+    This ignores one-day flips (holidays, half days) and never rolls back.
+    """
+    leader = volume.idxmax(axis=1)
+    current = leader.iloc[0]
+    out = []
+    for i, (day, lead) in enumerate(leader.items()):
+        later = expiry[lead] > expiry[current]
+        if later and (leader.iloc[i : i + confirm_days] == lead).all():
+            current = lead
+        if expiry[current].normalize() < day:  # expired without a confirmed successor
+            current = lead
+        out.append(current)
+    return pd.Series(out, index=volume.index, name="front")
 
 
-def volume_roll_dates(volume: pd.DataFrame) -> pd.DataFrame:
-    """Days on which the most-traded contract changes, with the old and new contract."""
-    front = front_by_volume(volume)
-    changed = front.ne(front.shift()) & front.shift().notna()
-    return pd.DataFrame({"from": front.shift()[changed], "to": front[changed]})
+def roll_events(schedule: pd.Series, expiry: pd.Series) -> pd.DataFrame:
+    """One row per roll: date, old and new contract, weekdays left before the old one expires.
+
+    ``sessions_left`` counts weekdays from the roll date up to (not including) expiry day;
+    exchange holidays are not removed, so it can be one session high around them.
+    """
+    changed = schedule.ne(schedule.shift()) & schedule.shift().notna()
+    days = schedule.index
+    rows = []
+    for day in days[changed]:
+        old = schedule.shift()[day]
+        exp = expiry[old].tz_convert(None).normalize()
+        left = int(np.busday_count(day.tz_convert(None).date(), exp.date()))
+        rows.append({"date": day, "from": old, "to": schedule[day], "sessions_left": left})
+    return pd.DataFrame(rows)
+
+
+def continuous_roll_dates(mappings: dict, symbol: str, contracts: pd.Series) -> pd.Series:
+    """Dates on which a Databento continuous symbol (e.g. ``ES.v.0``) switches contract.
+
+    Read from ``DBNStore.mappings`` rather than from the DataFrame's ``symbol`` column:
+    when two continuous symbols resolve to the same contract on a day, the data holds one
+    bar for that instrument and the column can name only one of them.
+    ``contracts`` maps instrument_id to a contract label (``contract_info(...)["contract"]``).
+    """
+    spans = mappings[symbol]
+    dates = [pd.Timestamp(m["start_date"], tz="UTC") for m in spans[1:]]
+    labels = [contracts.get(int(m["symbol"])) for m in spans[1:]]
+    return pd.Series(dates, index=labels, name=symbol)
+
+
+def _pick(wide: pd.DataFrame, cols: pd.Series) -> np.ndarray:
+    """Value of ``wide`` in column ``cols[t]`` on each row ``t`` (NaN if missing)."""
+    pos = wide.columns.get_indexer(cols.fillna(""))
+    vals = wide.to_numpy(dtype=float)
+    out = np.full(len(wide), np.nan)
+    ok = pos >= 0
+    out[ok] = vals[np.flatnonzero(ok), pos[ok]]
+    return out
+
+
+def stitched_returns(closes: pd.DataFrame, held: pd.Series) -> pd.DataFrame:
+    """Daily returns of a rolled futures position, done right and done naively.
+
+    ``held[t]`` is the contract held over day ``t`` (bought at the close of ``t - 1``).
+
+    * ``true_ret``: the held contract's own change, ``close[held_t, t] / close[held_t, t-1]``.
+    * ``naive_ret``: what a series spliced from raw front-month closes shows,
+      ``close[held_t, t] / close[held_(t-1), t-1]``. On roll days it includes the price
+      gap between the two contracts, which no position ever earned.
+    * ``gap``: that gap in price points (new minus old, both at the ``t - 1`` close).
+    """
+    closes = closes.loc[held.index]
+    prev = closes.shift(1)
+    cur = _pick(closes, held)
+    prev_same = _pick(prev, held)
+    prev_held = _pick(prev, held.shift(1))
+    rolled = held.ne(held.shift()) & held.shift().notna()
+    return pd.DataFrame(
+        {
+            "held": held,
+            "rolled": rolled,
+            "true_ret": cur / prev_same - 1,
+            "naive_ret": cur / prev_held - 1,
+            "gap": np.where(rolled, prev_same - prev_held, 0.0),
+        },
+        index=held.index,
+    )

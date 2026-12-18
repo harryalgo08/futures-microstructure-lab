@@ -1,74 +1,11 @@
 """Tests for fml.features on small synthetic DataFrames (no API calls)."""
 
-import numpy as np
+import datetime as dt
+
 import pandas as pd
 import pytest
 
 from fml import features as f
-
-T0 = pd.Timestamp("2026-12-01 14:30:00", tz="UTC")
-
-
-def book(rows: list[tuple[float, float, int, int]], seconds: list[float]) -> pd.DataFrame:
-    idx = T0 + pd.to_timedelta(seconds, unit="s")
-    return pd.DataFrame(
-        rows, columns=["bid_px_00", "ask_px_00", "bid_sz_00", "ask_sz_00"], index=idx
-    )
-
-
-def test_mid_spread_imbalance():
-    df = book([(100.00, 100.25, 30, 10), (100.00, 100.50, 0, 0)], [0, 1])
-    assert f.mid_price(df).tolist() == [100.125, 100.25]
-    assert f.spread_ticks(df).tolist() == [1.0, 2.0]
-    imb = f.book_imbalance(df)
-    assert imb.iloc[0] == pytest.approx(0.5)
-    assert np.isnan(imb.iloc[1])  # empty book -> undefined, not zero
-
-
-def test_clean_drops_crossed_locked_and_empty():
-    df = book(
-        [
-            (100.0, 100.25, 5, 5),
-            (100.0, 100.0, 5, 5),
-            (100.25, 100.0, 5, 5),
-            (np.nan, 100.25, 5, 5),
-            (100.0, 100.25, 0, 5),
-        ],
-        [0, 1, 2, 3, 4],
-    )
-    assert len(f.clean_top_of_book(df)) == 1
-
-
-def test_sample_on_grid_uses_last_state_before_tick():
-    df = book([(1, 2, 1, 1), (3, 4, 1, 1), (5, 6, 1, 1)], [0.0, 0.4, 1.7])
-    out = f.sample_on_grid(df, "1s")
-    assert out.index.tolist() == [T0, T0 + pd.Timedelta("1s")]
-    assert out["bid_px_00"].tolist() == [1, 3]
-
-
-def test_forward_change_is_asof_and_nan_past_end():
-    s = pd.Series([10.0, 11.0, 13.0], index=T0 + pd.to_timedelta([0, 1, 3], unit="s"))
-    fwd = f.forward_change(s, "2s")
-    # t=0 -> value at 2s is the 1s print (11); t=1 -> value at 3s (13); t=3 -> past the end
-    assert fwd.iloc[0] == 1.0
-    assert fwd.iloc[1] == 2.0
-    assert np.isnan(fwd.iloc[2])
-
-
-def test_decile_table_monotone_signal():
-    rng = np.random.default_rng(0)
-    signal = pd.Series(rng.uniform(-1, 1, 1000))
-    outcome = pd.DataFrame({"y": signal * 2 + rng.normal(0, 0.1, 1000)})
-    table = f.decile_table(signal, outcome)
-    assert len(table) == 10
-    assert table["n"].sum() == 1000
-    assert table["y_mean"].is_monotonic_increasing
-
-
-def test_decile_table_handles_ties():
-    signal = pd.Series([0.0] * 50 + [1.0] * 50)
-    table = f.decile_table(signal, pd.DataFrame({"y": np.arange(100.0)}))
-    assert (table["n"] == 10).all()
 
 
 def test_is_outright():
@@ -76,18 +13,65 @@ def test_is_outright():
     assert mask.tolist() == [True, True, False, True, False]
 
 
-def test_volume_roll_dates():
-    days = pd.date_range("2026-12-08", periods=4, tz="UTC")
-    bars = pd.DataFrame(
+def _roll_fixture():
+    defs = pd.DataFrame(
         {
-            "symbol": ["ESZ6", "ESH7", "ESZ6-ESH7"] * 4,
-            "volume": [900, 100, 50, 600, 400, 80, 300, 700, 90, 100, 900, 10],
-        },
-        index=days.repeat(3),
+            "raw_symbol": ["ESZ6", "ESH7", "ESZ6-ESH7"],
+            "instrument_id": [1, 2, 3],
+            "expiration": pd.to_datetime(["2026-12-18", "2027-03-19", "2026-12-18"], utc=True),
+            "min_price_increment": [0.25, 0.25, 0.05],
+        }
     )
-    vol = f.daily_volume_by_contract(bars)
-    assert list(vol.columns) == ["ESH7", "ESZ6"]
-    rolls = f.volume_roll_dates(vol)
-    assert len(rolls) == 1
-    assert rolls.index[0] == days[2]
-    assert (rolls.iloc[0]["from"], rolls.iloc[0]["to"]) == ("ESZ6", "ESH7")
+    days = pd.bdate_range("2026-12-07", periods=6, tz="UTC")  # Mon 7 .. Mon 14 Dec
+    vol = {1: [900, 800, 300, 900, 200, 100], 2: [100, 200, 700, 100, 800, 900], 3: [5] * 6}
+    close = {1: [100.0, 101, 102, 103, 104, 105], 2: [110.0, 111, 112, 113, 114, 115], 3: [9] * 6}
+    rows = [
+        {"instrument_id": i, "volume": vol[i][k], "close": close[i][k], "ts": d}
+        for k, d in enumerate(days)
+        for i in (1, 2, 3)
+    ]
+    bars = pd.DataFrame(rows).set_index("ts")
+    return f.contract_info(defs, "ES"), bars, days
+
+
+def test_contract_info_labels_and_drops_spreads():
+    info, _, _ = _roll_fixture()
+    assert info["contract"].tolist() == ["ESZ26", "ESH27"]
+
+
+def test_front_schedule_ignores_one_day_flip_and_never_rolls_back():
+    info, bars, days = _roll_fixture()
+    vol = f.daily_by_contract(bars, info)
+    assert list(vol.columns) == ["ESZ26", "ESH27"]
+    expiry = info.set_index("contract")["expiration"]
+    sched = f.front_schedule(vol, expiry, confirm_days=2)
+    # ESH27 leads on day 3 for one day only, then for good from day 5
+    assert sched.tolist() == ["ESZ26"] * 4 + ["ESH27"] * 2
+    ev = f.roll_events(sched, expiry)
+    assert ev.loc[0, "date"] == days[4]
+    assert ev.loc[0, "sessions_left"] == 5  # Fri 11 Dec roll, Fri 18 Dec expiry: 11, 14-17 Dec
+
+
+def test_stitched_returns_separate_gap_from_return():
+    info, bars, days = _roll_fixture()
+    closes = f.daily_by_contract(bars, info, "close")
+    held = pd.Series(["ESZ26"] * 3 + ["ESH27"] * 3, index=closes.index)
+    out = f.stitched_returns(closes, held)
+    roll_day = out.iloc[3]
+    assert bool(roll_day["rolled"])
+    assert roll_day["gap"] == pytest.approx(112 - 102)
+    assert roll_day["true_ret"] == pytest.approx(113 / 112 - 1)
+    assert roll_day["naive_ret"] == pytest.approx(113 / 102 - 1)
+    assert out["gap"].iloc[[1, 2, 4, 5]].eq(0).all()
+
+
+def test_continuous_roll_dates_reads_mappings():
+    mappings = {
+        "ES.v.0": [
+            {"start_date": dt.date(2026, 9, 1), "end_date": dt.date(2026, 12, 16), "symbol": "1"},
+            {"start_date": dt.date(2026, 12, 16), "end_date": dt.date(2026, 12, 18), "symbol": "2"},
+        ]
+    }
+    contracts = pd.Series({1: "ESZ26", 2: "ESH27"})
+    out = f.continuous_roll_dates(mappings, "ES.v.0", contracts)
+    assert out.to_dict() == {"ESH27": pd.Timestamp("2026-12-16", tz="UTC")}
